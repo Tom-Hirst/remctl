@@ -340,7 +340,7 @@ PRIORITY = Param(
 RECURRENCE_HELP = (
     "Recurrence rule (needs a due date): daily, weekly, monthly, yearly; optional xN interval after the frequency "
     "(daily x2); weekday lists (weekly mon,wed,fri); month days (monthly 1,15); ordinal weekdays "
-    "(monthly 4th-fri, monthly last-fri)."
+    "(monthly 4th-fri, monthly last-fri). hourly xN (every N hours) is written through ReminderKit and needs private: true."
 )
 ALARM_HELP = "Alarm relative to the due date (15m, 1h, 1d; needs a due date) or an ISO datetime."
 

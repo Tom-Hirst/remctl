@@ -1,6 +1,6 @@
 #import <Foundation/Foundation.h>
 #import <AppKit/AppKit.h>
-#define REMCTL_PRIVATE_PROTOCOL_VERSION 5
+#define REMCTL_PRIVATE_PROTOCOL_VERSION 6
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <dlfcn.h>
@@ -123,6 +123,8 @@
 - (void)addAlarm:(id)alarm;
 - (void)removeFromParentReminder;
 - (void)setContactHandles:(id)contactHandles;
+- (void)removeAllRecurrenceRules;
+- (id)addRecurrenceRuleWithFrequency:(NSInteger)frequency interval:(NSInteger)interval end:(id)end;
 @end
 
 // The "When Messaging a Person" trigger: the phone numbers and email addresses Messages matches.
@@ -179,6 +181,7 @@
 - (id)list;
 - (id)remObjectID;
 - (BOOL)isSubtask;
+- (id)dueDateComponents;
 - (id)subtaskContext;
 @end
 
@@ -1051,6 +1054,7 @@ int main(void) {
             @"set_flagged",
             @"set_urgent",
             @"set_early_reminder",
+            @"set_recurrence",
             @"add_location_alarm",
             @"create_list",
             @"create_group",
@@ -2653,6 +2657,26 @@ int main(void) {
                 id attachment = [attachmentContext addImageAttachmentWithURL:fileURL width:width height:height error:&error];
                 if (!attachment) fail(error.localizedDescription ?: [NSString stringWithFormat:@"Image attachment failed: %@", path]);
                 addedImages += 1;
+            }
+        } else if ([action isEqualToString:@"set_recurrence"]) {
+            // ReminderKit frequencies: 0 daily, 1 weekly, 2 monthly, 3 yearly, 4 hourly.
+            // EventKit has no hourly, so hourly repeats are only reachable here.
+            if (![change respondsToSelector:@selector(removeAllRecurrenceRules)] ||
+                ![change respondsToSelector:@selector(addRecurrenceRuleWithFrequency:interval:end:)]) {
+                fail(@"ReminderKit recurrence editing is unavailable on this macOS version");
+            }
+            [change removeAllRecurrenceRules];
+            if ([cmd[@"clear"] boolValue]) {
+                details[@"recurrenceCleared"] = @YES;
+            } else {
+                NSInteger frequency = [cmd[@"frequency"] integerValue];
+                NSInteger interval = [cmd[@"interval"] integerValue];
+                if (frequency < 0 || frequency > 4) fail(@"Recurrence frequency must be between 0 and 4");
+                if (interval < 1) fail(@"Recurrence interval must be at least 1");
+                if (![reminder dueDateComponents]) fail(@"A repeating reminder needs a due date");
+                id rule = [change addRecurrenceRuleWithFrequency:frequency interval:interval end:nil];
+                if (!rule) fail(@"Could not create ReminderKit recurrence rule");
+                details[@"recurrence"] = @{@"frequency": @(frequency), @"interval": @(interval)};
             }
         } else if ([action isEqualToString:@"set_flagged"]) {
             id flaggedContext = [change flaggedContext];

@@ -5389,6 +5389,7 @@ def location_alarm_exists(reminder_ckid, *, title=None, latitude=None, longitude
 
 IDEMPOTENT_PRIVATE_ACTIONS = {
     "assign_section",
+    "set_recurrence",
     "assign_sharee",
     "clear_assignment",
     "set_flagged",
@@ -6155,8 +6156,24 @@ def set_messaging_contact(reminder_ckid, a, partial_context=None):
     return {**result, "verified": True}
 
 
+# ReminderKit recurrence frequencies; EventKit has no hourly, so hourly goes through remctl-private.
+PRIVATE_RECURRENCE_FREQUENCIES = {"hourly": 4}
+
+
+def private_recurrence_from_args(a):
+    """The parsed recurrence when only ReminderKit can write it (hourly), else None."""
+    value = getattr(a, "recurrence", None)
+    if not value or (isinstance(value, str) and value.strip().lower() in {"clear", "none", "never"}):
+        return None
+    parsed = parse_recurrence(value)
+    if parsed and parsed.get("frequency") in PRIVATE_RECURRENCE_FREQUENCIES:
+        return parsed
+    return None
+
+
 def private_changes_from_args(a):
     return any([
+        private_recurrence_from_args(a) is not None,
         getattr(a, "url", None),
         getattr(a, "tags", None),
         getattr(a, "set_tags", None) is not None,
@@ -6185,6 +6202,7 @@ def private_changes_from_args(a):
 
 def private_only_changes_from_args(a):
     return any([
+        private_recurrence_from_args(a) is not None,
         getattr(a, "set_tags", None) is not None,
         getattr(a, "clear_tags", False),
         getattr(a, "remove_tag", None),
@@ -6211,7 +6229,7 @@ def private_only_changes_from_args(a):
 def refuse_private_args_without_opt_in(a):
     if private_only_changes_from_args(a) and not private_metadata_enabled(a):
         print(
-            "Error: synced tag replacement/removal, rich-link replacement, grocery, section, assignment, subtask, image, urgent, early-reminder, flagged, messaging-contact, and location writes require --private. "
+            "Error: synced tag replacement/removal, rich-link replacement, grocery, section, assignment, subtask, image, urgent, early-reminder, flagged, hourly-recurrence, messaging-contact, and location writes require --private. "
             "Example: remctl add \"Milk\" -l Groceries --private --grocery",
             file=sys.stderr,
         )
@@ -6489,6 +6507,15 @@ def apply_private_changes(reminder_ckid, a, db=None, list_pk=None, partial_conte
             "action": "set_flagged",
             "id": reminder_ckid,
             "flagged": bool(flagged_value),
+        }, partial_context=partial_context))
+
+    private_recurrence = private_recurrence_from_args(a)
+    if private_recurrence is not None:
+        results.append(private_action({
+            "action": "set_recurrence",
+            "id": reminder_ckid,
+            "frequency": PRIVATE_RECURRENCE_FREQUENCIES[private_recurrence["frequency"]],
+            "interval": private_recurrence["interval"],
         }, partial_context=partial_context))
 
     if getattr(a, "urgent", None) is not None:
@@ -7981,7 +8008,9 @@ def normalize_recurrence_object(spec):
     fields = {"frequency", "interval", "daysOfWeek", "daysOfWeekDetailed", "weekNumbers",
               "daysOfMonth", "monthsOfYear", "daysOfYear", "weeksOfYear", "setPositions",
               "count", "endDate", "end"}
-    if set(spec) - fields or spec.get("frequency") not in ("daily", "weekly", "monthly", "yearly"):
+    if set(spec) - fields or spec.get("frequency") not in ("hourly", "daily", "weekly", "monthly", "yearly"):
+        return None
+    if spec.get("frequency") == "hourly" and set(spec) - {"frequency", "interval"}:
         return None
     result = dict(spec)
     interval = result.setdefault("interval", 1)
@@ -8057,7 +8086,7 @@ def parse_recurrence(spec):
     if not parts:
         return None
     freq = parts[0]
-    if freq not in {"daily", "weekly", "monthly", "yearly"}:
+    if freq not in {"hourly", "daily", "weekly", "monthly", "yearly"}:
         return None
 
     rest = parts[1:]
@@ -8071,7 +8100,7 @@ def parse_recurrence(spec):
     result = {"frequency": freq, "interval": interval}
     if not rest:
         return result
-    if len(rest) != 1:
+    if freq == "hourly" or len(rest) != 1:
         return None
     tokens = [d.strip() for d in rest[0].split(",") if d.strip()]
     if not tokens:
@@ -8099,7 +8128,7 @@ def parse_recurrence(spec):
 
 def fail_invalid_recurrence(value):
     print(
-        f"Error: could not parse recurrence {value!r}. Use daily, weekly, "
+        f"Error: could not parse recurrence {value!r}. Use hourly (with --private), daily, weekly, "
         "monthly, yearly, 'weekly mon,wed,fri', 'monthly 1,15', "
         "'monthly 4th-fri', 'monthly last-fri', 'monthly -1-fri', or an "
         "interval like 'daily x2' / 'monthly x2 4th-fri'. The xN interval (1-999) "
@@ -9965,6 +9994,11 @@ def cmd_add(a):
     parsed_recurrence = None
     if hasattr(a, 'recurrence') and a.recurrence:
         parsed_recurrence = recurrence_or_die(a.recurrence)
+        if parsed_recurrence.get("frequency") in PRIVATE_RECURRENCE_FREQUENCIES:
+            if not dt:
+                print("Error: an hourly repeat needs a due date (--due).", file=sys.stderr)
+                sys.exit(1)
+            parsed_recurrence = None
     parsed_alarm = None
     if hasattr(a, 'alarm') and a.alarm:
         parsed_alarm = parse_alarm(a.alarm)
@@ -10715,6 +10749,8 @@ def cmd_edit(a):
     clear_recurrence = isinstance(getattr(a, "recurrence", None), str) and a.recurrence.strip().lower() in {"clear", "none", "never"}
     if getattr(a, "recurrence", None) and not clear_recurrence:
         parsed_recurrence = recurrence_or_die(a.recurrence)
+        if parsed_recurrence.get("frequency") in PRIVATE_RECURRENCE_FREQUENCIES:
+            parsed_recurrence = None
 
     # Parse due date exactly once, up front. Warn loudly if an unparseable
     # string was given so the user doesn't silently get a no-op write that
@@ -15693,7 +15729,7 @@ def build_parser():
     c.add_argument("-f", "--flag", action="store_true", help="Set the real flagged state through ReminderKit, or AppleScript when the private helper is unavailable")
     c.add_argument("-t", "--tags", help="Comma-separated tags; inline #hashtags normally, synced Reminders tags with --private")
     c.add_argument("--url", help="URL; appended to notes normally, synced rich link with --private (web URL or app link such as obsidian://)")
-    c.add_argument("--recurrence", help="Recurrence: daily, weekly, monthly, yearly, 'weekly mon,wed,fri', 'monthly 1,15', 'monthly 4th-fri', 'monthly last-fri', 'monthly -1-fri', interval xN 1-999 like 'daily x2' / 'monthly x2 4th-fri' (bridge only)")
+    c.add_argument("--recurrence", help="Recurrence: hourly (needs --private, e.g. 'hourly x4'), daily, weekly, monthly, yearly, 'weekly mon,wed,fri', 'monthly 1,15', 'monthly 4th-fri', 'monthly last-fri', 'monthly -1-fri', interval xN 1-999 like 'daily x2' / 'monthly x2 4th-fri' (bridge only)")
     c.add_argument("--alarm", help="Alarm: 15m, 1h, 1d, or ISO datetime (bridge only)")
     c.add_argument("--private", action="store_true", help="Use unsupported private ReminderKit writes for URL/tags/sections/assignments/subtasks/images")
     c.add_argument("--private-metadata", action="store_true", help=argparse.SUPPRESS)
@@ -15813,7 +15849,7 @@ def build_parser():
     rich_links = c.add_mutually_exclusive_group()
     rich_links.add_argument("--set-url", metavar="URL", help="Private metadata: replace every rich link with this one")
     rich_links.add_argument("--clear-urls", action="store_true", help="Private metadata: remove every rich link")
-    c.add_argument("--recurrence", help="Recurrence: daily, weekly, monthly, yearly, 'weekly mon,wed,fri', 'monthly 1,15', 'monthly 4th-fri', 'monthly last-fri', 'monthly -1-fri', interval xN 1-999 like 'daily x2' / 'monthly x2 4th-fri' (bridge only)")
+    c.add_argument("--recurrence", help="Recurrence: hourly (needs --private, e.g. 'hourly x4'), daily, weekly, monthly, yearly, 'weekly mon,wed,fri', 'monthly 1,15', 'monthly 4th-fri', 'monthly last-fri', 'monthly -1-fri', interval xN 1-999 like 'daily x2' / 'monthly x2 4th-fri' (bridge only)")
     c.add_argument("--alarm", help="Alarm: 15m, 1h, 1d, ISO datetime, or clear (bridge only)")
     c.add_argument("--private", action="store_true", help="Use guarded Reminders metadata writes for URL/tags/sections/assignments/subtasks/images/location alarms")
     c.add_argument("--private-metadata", action="store_true", help=argparse.SUPPRESS)

@@ -12,6 +12,7 @@ RECURRENCE_FREQUENCIES = {
     1: "weekly",
     2: "monthly",
     3: "yearly",
+    4: "hourly",
 }
 
 # Reminders timestamps count seconds from 2001-01-01T00:00:00Z, itself a UTC midnight.
